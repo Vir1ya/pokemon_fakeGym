@@ -1,0 +1,76 @@
+# Dependencies and package-manager caches
+/node_modules/
+/.npm/
+/.pnpm-store/
+/.yarn/
+.pnp.*
+
+# Generated builds, packages and test output
+/dist/
+/artifacts/
+/coverage/
+/tests/
+/.vite/
+/.cache/
+/tmp/
+/temp/
+*.tsbuildinfo
+.eslintcache
+.web-ext-artifacts/
+
+# Environment files and local overrides
+.env
+.env.*
+!.env.example
+*.local
+
+# Private reverse-engineering notes, captures and account data
+/reference/
+*.har
+cookies*.txt
+cookies*.json
+session*.json
+storage*.json
+local-storage*.json
+
+# Browser profiles, extension signing files and packaged add-ons
+/.web-ext-profile/
+/.firefox-profile/
+/.chrome-profile/
+/browser-profile/
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.crx
+*.xpi
+
+# Logs and crash reports
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.pid
+*.seed
+*.stackdump
+
+# Local AI/editor configuration
+/.claude/
+/.codex/
+/.agents/
+/.idea/
+/.vscode/
+*.swp
+*.swo
+*~
+
+# Operating-system metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
