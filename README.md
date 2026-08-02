@@ -50,5 +50,3 @@ Chromium 调试时运行 `npm run build:chromium`，解压 `artifacts/pseudo-gym
 ## 当前边界
 
 战斗仍采用简化规则，不实现特性、道具、天气、异常状态、暴击、复杂技能效果和社区奖励写回。馆主与大赛对手配置位于 `src/data/gym.ts`，进度仅保存在当前浏览器的扩展本地存储中；Firefox 与 Chromium 的存档不会自动互通。
-
-原始抓包和账号数据文件已加入 `.gitignore`，不会作为公开 fixture 提交；测试使用 `tests/fixtures/getpms.sample.xml` 的脱敏样例。
