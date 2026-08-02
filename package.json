@@ -1,0 +1,29 @@
+{
+  "name": "pokemon-gym-extension",
+  "version": "0.6.0",
+  "private": true,
+  "description": "社区宝可梦伪·道馆浏览器扩展",
+  "type": "module",
+  "scripts": {
+    "build": "npm run build:firefox",
+    "build:base": "vite build --config vite.content.config.ts && vite build --config vite.background.config.ts",
+    "build:firefox": "npm run build:base && node scripts/select-manifest.mjs firefox",
+    "build:chromium": "npm run build:base && node scripts/select-manifest.mjs chromium",
+    "package:firefox": "npm run build:firefox && web-ext build --source-dir dist --artifacts-dir artifacts --filename pseudo-gym-firefox.zip --overwrite-dest",
+    "package:chromium": "npm run build:chromium && web-ext build --source-dir dist --artifacts-dir artifacts --filename pseudo-gym-chromium.zip --overwrite-dest",
+    "package:all": "npm run package:firefox && npm run package:chromium",
+    "run:firefox": "npm run build:firefox && web-ext run --source-dir dist",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.268",
+    "@types/node": "^26.1.2",
+    "jsdom": "^30.0.1",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.10",
+    "vitest": "^2.1.5",
+    "web-ext": "^8.10.0"
+  }
+}

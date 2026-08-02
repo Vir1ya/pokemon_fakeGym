@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "伪·道馆挑战",
+  "version": "0.6.0",
+  "description": "在精灵贝壳梦加入八大道馆、八馆连战和16强冠军大赛。",
+  "permissions": ["storage"],
+  "host_permissions": [
+    "https://www.tuilixy.net/*",
+    "https://pokeapi.co/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.tuilixy.net/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["assets/*.webp"],
+      "matches": ["https://www.tuilixy.net/*"]
+    }
+  ],
+  "action": {
+    "default_title": "伪·道馆挑战"
+  }
+}
