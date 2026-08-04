@@ -1,4 +1,4 @@
-import type { MoveData } from '../domain/types';
+import type { BattleStat, BattleStatus, MoveData } from '../domain/types';
 import { normalizeType, typeLabel } from './type-chart';
 
 const fallbackByType: Record<string, { id: string; name: string; power: number; category: 'physical' | 'special' }> = {
@@ -50,5 +50,41 @@ export function fillMoves(moves: MoveData[], types: string[]): MoveData[] {
 }
 
 export function moveSummary(move: MoveData): string {
+  if (move.category === 'status') return `${typeLabel(move.type)} · 变化`;
   return `${typeLabel(move.type)} · ${move.category === 'physical' ? '物理' : '特殊'} · 威力 ${move.power}`;
+}
+
+const statusEffectLabels: Record<BattleStatus, string> = {
+  burn: '灼伤', poison: '中毒', paralysis: '麻痹', sleep: '睡眠', freeze: '冰冻',
+};
+
+const statEffectLabels: Record<BattleStat, string> = {
+  attack: '攻击', defense: '防御', specialAttack: '特攻', specialDefense: '特防',
+  speed: '速度', accuracy: '命中', evasion: '闪避',
+};
+
+export function moveEffectSummary(
+  move: Pick<MoveData, 'category'> & Partial<Pick<MoveData, 'description' | 'power' | 'accuracy' | 'effect'>>,
+): string {
+  const parts: string[] = [];
+  if (move.category === 'status') parts.push('变化招式，不直接造成伤害');
+  else parts.push(`${move.power === undefined ? '造成' : `造成威力 ${move.power} 的`}${move.category === 'physical' ? '物理' : '特殊'}伤害`);
+  const effect = move.effect;
+  if (effect?.status) {
+    const target = effect.statusTarget === 'self' ? '自身' : '目标';
+    parts.push(`${effect.statusChance ?? 100}% 概率使${target}${statusEffectLabels[effect.status]}`);
+  }
+  if (effect?.healing) parts.push(`恢复自身最大 HP 的 ${effect.healing}%`);
+  if (effect?.drain && effect.drain > 0) parts.push(`恢复所造成伤害的 ${effect.drain}%`);
+  if (effect?.drain && effect.drain < 0) parts.push(`承受所造成伤害 ${Math.abs(effect.drain)}% 的反作用力`);
+  if ((effect?.maxHits ?? 1) > 1) parts.push(`连续命中 ${effect?.minHits ?? 2}～${effect?.maxHits ?? 2} 次`);
+  if (effect?.flinchChance) parts.push(`${effect.flinchChance}% 概率使目标畏缩`);
+  for (const change of effect?.statChanges ?? []) {
+    const target = change.target === 'self' ? '自身' : '目标';
+    const direction = change.stages > 0 ? '提高' : '降低';
+    const chance = change.chance < 100 ? `${change.chance}% 概率` : '';
+    parts.push(`${chance}${direction}${target}${statEffectLabels[change.stat]} ${Math.abs(change.stages)} 级`);
+  }
+  if (move.accuracy !== undefined) parts.push(`命中率 ${move.accuracy}%`);
+  return `${parts.join('；')}。`;
 }

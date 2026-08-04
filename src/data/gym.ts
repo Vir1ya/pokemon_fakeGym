@@ -1,5 +1,5 @@
 import { opponentStats } from '../domain/difficulty';
-import type { BattlePokemon, BattleSize, GymConfig, MoveData, TournamentEntrant } from '../domain/types';
+import type { BattlePokemon, BattleSize, GymConfig, MoveData, MoveEffect, TournamentEntrant } from '../domain/types';
 
 interface SpeciesSpec {
   no: number;
@@ -28,8 +28,33 @@ const moveNames: Record<string, [string, string]> = {
   fairy: ['魔法闪耀', '嬉闹'], normal: ['高速星星', '猛撞'], fire: ['喷射火焰', '火焰拳'],
 };
 
-function gymMove(id: string, name: string, type: string, power: number, category: 'physical' | 'special', accuracy = 100): MoveData {
-  return { id, displayName: name, type, power, accuracy, category, priority: 0, source: 'gym' };
+function gymMove(
+  id: string, name: string, type: string, power: number, category: MoveData['category'], accuracy = 100, effect?: MoveEffect,
+): MoveData {
+  return { id, displayName: name, type, power, accuracy, category, priority: 0, effect, source: 'gym' };
+}
+
+function gymUtilityMove(gymId: string, spec: SpeciesSpec, themeType: string): MoveData {
+  const id = `${gymId}-${spec.no}-utility`;
+  const utilityByType: Record<string, MoveData> = {
+    rock: gymMove(id, '岩石打磨', 'rock', 0, 'status', 100, { statChanges: [{ stat: 'speed', stages: 2, target: 'self', chance: 100 }] }),
+    water: gymMove(id, '水流环', 'water', 0, 'status', 100, { healing: 35 }),
+    electric: gymMove(id, '电磁波', 'electric', 0, 'status', 90, { status: 'paralysis', statusChance: 100 }),
+    grass: gymMove(id, '光合作用', 'grass', 0, 'status', 100, { healing: 50 }),
+    poison: gymMove(id, '剧毒', 'poison', 0, 'status', 90, { status: 'poison', statusChance: 100 }),
+    psychic: gymMove(id, '冥想', 'psychic', 0, 'status', 100, { statChanges: [
+      { stat: 'specialAttack', stages: 1, target: 'self', chance: 100 },
+      { stat: 'specialDefense', stages: 1, target: 'self', chance: 100 },
+    ] }),
+    ice: gymMove(id, '冰冻之风', 'ice', 55, 'special', 95, { statChanges: [{ stat: 'speed', stages: -1, target: 'opponent', chance: 100 }] }),
+    dragon: gymMove(id, '龙之舞', 'dragon', 0, 'status', 100, { statChanges: [
+      { stat: 'attack', stages: 1, target: 'self', chance: 100 },
+      { stat: 'speed', stages: 1, target: 'self', chance: 100 },
+    ] }),
+  };
+  return utilityByType[themeType] ?? gymMove(id, '自我激励', 'normal', 0, 'status', 100, {
+    statChanges: [{ stat: spec.style === 'special' ? 'specialAttack' : 'attack', stages: 1, target: 'self', chance: 100 }],
+  });
 }
 
 function makeMoves(gymId: string, spec: SpeciesSpec, themeType: string): MoveData[] {
@@ -43,7 +68,7 @@ function makeMoves(gymId: string, spec: SpeciesSpec, themeType: string): MoveDat
     gymMove(`${gymId}-${spec.no}-primary`, primaryNames[prefersPhysical ? 1 : 0], primary, 80, prefersPhysical ? 'physical' : 'special', 95),
     gymMove(`${gymId}-${spec.no}-secondary`, secondaryNames[prefersSpecial ? 0 : 1], secondary, 75, prefersSpecial ? 'special' : 'physical', 95),
     gymMove(`${gymId}-${spec.no}-coverage`, moveNames[themeType]?.[prefersPhysical ? 1 : 0] ?? '猛撞', themeType, 70, prefersPhysical ? 'physical' : 'special'),
-    gymMove(`${gymId}-${spec.no}-normal`, '猛撞', 'normal', 70, 'physical', 95),
+    gymUtilityMove(gymId, spec, themeType),
   ];
 }
 

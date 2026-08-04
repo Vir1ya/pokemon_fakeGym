@@ -5,14 +5,18 @@ export interface OpponentLevelRange {
   max: number;
 }
 
-const difficultyConfig: Record<BattleDifficulty, { low: number; high: number; cap: number }> = {
-  easy: { low: -10, high: -8, cap: 50 },
-  normal: { low: 5, high: 8, cap: 50 },
-  master: { low: 10, high: 15, cap: 65 },
+const difficultyConfig: Record<BattleDifficulty, { low: number; high: number }> = {
+  easy: { low: -10, high: -8 },
+  normal: { low: 5, high: 8 },
+  master: { low: 10, high: 15 },
 };
 
 export function calculateTeamBenchmark(teamOrLevels: BattlePokemon[] | number[]): number {
-  const levels = teamOrLevels.map((item) => typeof item === 'number' ? item : item.level).filter(Number.isFinite).sort((a, b) => a - b);
+  const levels = teamOrLevels
+    .map((item) => typeof item === 'number' ? item : item.level)
+    .filter(Number.isFinite)
+    .map((level) => Math.max(1, Math.min(100, level)))
+    .sort((a, b) => a - b);
   if (!levels.length) return 1;
   const middle = Math.floor(levels.length / 2);
   const median = levels.length % 2 ? levels[middle] : (levels[middle - 1] + levels[middle]) / 2;
@@ -21,9 +25,10 @@ export function calculateTeamBenchmark(teamOrLevels: BattlePokemon[] | number[])
 
 export function opponentLevelRange(benchmark: number, difficulty: BattleDifficulty): OpponentLevelRange {
   const config = difficultyConfig[difficulty];
+  const safeBenchmark = Math.max(1, Math.min(100, Number.isFinite(benchmark) ? benchmark : 1));
   return {
-    min: Math.max(1, Math.min(config.cap, Math.round(benchmark + config.low))),
-    max: Math.max(1, Math.min(config.cap, Math.round(benchmark + config.high))),
+    min: Math.max(1, Math.round(safeBenchmark + config.low)),
+    max: Math.max(1, Math.round(safeBenchmark + config.high)),
   };
 }
 

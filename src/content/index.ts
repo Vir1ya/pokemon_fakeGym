@@ -1,21 +1,22 @@
 import { fetchCarriedPokemonWithDomFallback } from '../integrations/community';
-import { fillMoves, moveSummary } from '../data/fallback-moves';
+import { fillMoves, moveEffectSummary, moveSummary } from '../data/fallback-moves';
 import { gyms, gymById, gymRoster, tournamentPokemonById, tournamentTeam } from '../data/gym';
 import { normalizeType, typeLabel } from '../data/type-chart';
 import { currentTournamentOpponent } from '../domain/campaign';
 import { BattleEngine } from '../domain/battle';
 import {
-  battleDifficultyLabels, calculateTeamBenchmark, distributeOpponentLevels, scaleOpponentTeam,
+  battleDifficultyLabels, calculateTeamBenchmark, distributeOpponentLevels, opponentStats, scaleOpponentTeam,
 } from '../domain/difficulty';
 import { styles } from '../ui/styles';
 import type {
-  AdventureRecoveryMode, BattleDifficulty, BattleFrame, BattleMetadata, BattlePokemon, BattleResult,
+  AdventureRecoveryMode, BattleAction, BattleAchievementAward, BattleDifficulty, BattleFrame, BattleMetadata, BattlePokemon, BattleResult,
   BattleHistoryEntry, BattlePokemonSnapshot, BattleSize, BattleState, CampaignProgress, CommunityPokemon,
-  GymConfig, MoveData, MoveOptionsResponse, TournamentEntrant, TournamentRun,
+  GymConfig, MoveData, MoveOptionsResponse, TournamentEntrant, TournamentRun, TrainingPokemonResponse,
 } from '../domain/types';
 
-type HubTab = 'home' | 'gyms' | 'adventure' | 'tournament' | 'difficulty' | 'history';
-type PreparationPurpose = 'gym' | 'adventure' | 'tournament';
+type HubTab = 'home' | 'gyms' | 'adventure' | 'tournament' | 'training' | 'difficulty' | 'history';
+type PreparationPurpose = 'gym' | 'adventure' | 'tournament' | 'training';
+type TrainingMode = 'self' | 'ai';
 
 interface PreparedFighter {
   pokemon: CommunityPokemon;
@@ -29,12 +30,21 @@ interface PreparationContext {
   gymId?: string;
   adventureRecoveryMode?: AdventureRecoveryMode;
   adventureFormat?: 3 | 6;
+  trainingMode?: TrainingMode;
 }
 
 interface MatchContext extends BattleMetadata {
-  kind: 'gym' | 'adventure' | 'tournament';
+  kind: 'gym' | 'adventure' | 'tournament' | 'training';
   targetId: string;
   battleSize: number;
+  trainingMode?: TrainingMode;
+  trainingSeed?: number;
+  trainingFallbackMoves?: number;
+}
+
+interface TrainingEnemyDraft extends TrainingPokemonResponse {
+  level: number;
+  selectedMoveIds: Set<string>;
 }
 
 let styleInjected = false;
@@ -61,6 +71,10 @@ let adventureSelection: string[] = [];
 let adventureRecoveryMode: AdventureRecoveryMode = 'full-rest';
 let adventureFormat: 3 | 6 = 6;
 let animationLocked = false;
+let trainingMode: TrainingMode = 'ai';
+let trainingSize: BattleSize = 1;
+let trainingEnemies: TrainingEnemyDraft[] = [];
+let pendingManualPlayerAction: BattleAction | null = null;
 
 function escapeHtml(value: unknown): string {
   return String(value ?? '').replace(/[&<>'"]/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[character] ?? character));
@@ -74,6 +88,11 @@ function safeImageUrl(value: string | undefined): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+function moveTooltipMarkup(move: Parameters<typeof moveEffectSummary>[0]): string {
+  const summary = moveEffectSummary(move);
+  return `<span class="pg-move-tooltip" role="tooltip"><b>技能效果</b><span>${escapeHtml(summary)}</span>${move.description ? `<small>${escapeHtml(move.description)}</small>` : ''}</span>`;
 }
 
 function replaceMarkup(element: HTMLElement, markup: string): void {
@@ -120,6 +139,20 @@ async function sendMoveRequest(pokemon: CommunityPokemon): Promise<MoveOptionsRe
   return response.result;
 }
 
+async function sendTrainingPokemon(query: string, level: number): Promise<TrainingPokemonResponse> {
+  const response = await sendRuntime<{ result: TrainingPokemonResponse }>({
+    type: 'LOAD_TRAINING_POKEMON', query, level,
+  });
+  return response.result;
+}
+
+async function sendRandomTrainingTeam(count: BattleSize, levels: number[], seed: number): Promise<TrainingPokemonResponse[]> {
+  const response = await sendRuntime<{ result: TrainingPokemonResponse[] }>({
+    type: 'LOAD_RANDOM_TRAINING_TEAM', count, levels, seed,
+  });
+  return response.result;
+}
+
 function body(): HTMLElement {
   if (!appRoot) throw new Error('挑战中心尚未打开');
   const element = appRoot.querySelector<HTMLElement>('#pg-content');
@@ -158,7 +191,7 @@ function hubNavigation(tab: HubTab): string {
   if (!progress) return '';
   const labels: Record<HubTab, string> = {
     home: '联盟大厅', gyms: '道馆巡礼', adventure: '八馆连战', tournament: '冠军大赛',
-    difficulty: '难度设置', history: '历史战绩',
+    training: '训练场', difficulty: '难度设置', history: '历史战绩',
   };
   return `<nav class="pg-sub-nav"><button data-hub-tab="home"><span>←</span> 返回联盟大厅</button><strong>${labels[tab]}</strong><small>${progress.badges.length}/8 徽章 · ${progress.tournament.championships} 次冠军</small></nav>`;
 }
@@ -176,6 +209,7 @@ function renderHub(tab: HubTab = activeTab): void {
   else if (tab === 'gyms') renderGymHub();
   else if (tab === 'adventure') renderAdventureHub();
   else if (tab === 'tournament') renderTournamentHub();
+  else if (tab === 'training') renderTrainingHub();
   else if (tab === 'difficulty') renderDifficultySettings();
   else renderHistory();
 }
@@ -188,12 +222,30 @@ function renderHome(): void {
     { id: 'gyms', icon: '◆', title: '道馆巡礼', detail: `已获得 ${progress.badges.length}/8 枚徽章`, className: 'gyms' },
     { id: 'adventure', icon: '∞', title: '八馆连战', detail: adventureRun?.status === 'active' ? `正在进行第 ${adventureRun.gymIndex + 1} 战` : `${progress.adventure.completions} 次通关`, className: 'adventure' },
     { id: 'tournament', icon: '♛', title: '冠军大赛', detail: tournamentRun?.status === 'active' ? `正在进行第 ${tournamentRun.currentRound + 1} 轮` : `${progress.tournament.championships} 次冠军`, className: 'tournament' },
+    { id: 'training', icon: '◎', title: '训练场', detail: '自我修行 · 实战演练', className: 'training' },
     { id: 'difficulty', icon: '◇', title: '难度设置', detail: battleDifficultyLabels[progress.settings.battleDifficulty], className: 'difficulty' },
     { id: 'history', icon: '▤', title: '历史战绩', detail: `已保存 ${progress.battleResults.length} 场`, className: 'history' },
   ];
-  const hero = escapeHtml(chrome.runtime.getURL('assets/league-home.webp'));
-  renderFrame(`<section class="pg-league-home" style="--league-home:url('${hero}')"><div class="pg-home-shade"></div><div class="pg-home-copy"><span>PSEUDO GYM LEAGUE</span><h2>训练家，下一站由你决定</h2><p>从八大道馆出发，穿过连战之路，最终登上冠军大赛的舞台。</p></div><div class="pg-home-menu">${entries.map((entry) => `<button class="pg-home-entry ${entry.className}" data-hub-tab="${entry.id}"><i>${entry.icon}</i><span><strong>${entry.title}</strong><small>${entry.detail}</small></span><b>进入</b></button>`).join('')}</div><div class="pg-home-profile"><span>联盟档案</span><strong>${progress.badges.length} 枚徽章</strong><small>${battleDifficultyLabels[progress.settings.battleDifficulty]} · ${progress.tournament.championships} 次冠军</small></div></section>`, '联盟大厅 · 选择你的下一段旅程');
+  const entryMarkup = (entry: typeof entries[number], utility = false) => `<button class="pg-home-entry ${utility ? 'utility' : 'primary'} ${entry.className}" data-hub-tab="${entry.id}"><i>${entry.icon}</i><span><strong>${entry.title}</strong><small>${entry.detail}</small></span><b>进入 <span>→</span></b></button>`;
+  renderFrame(`<section class="pg-league-home"><header class="pg-home-welcome"><div class="pg-home-copy"><span>PSEUDO GYM LEAGUE</span><h2>训练家，下一站由你决定</h2><p>挑战八大道馆、踏上连续试炼，或在训练场继续打磨你的队伍。</p></div><div class="pg-home-stats"><span><small>联盟徽章</small><strong>${progress.badges.length}/8</strong></span><span><small>当前难度</small><strong>${battleDifficultyLabels[progress.settings.battleDifficulty]}</strong></span><span><small>冠军次数</small><strong>${progress.tournament.championships}</strong></span></div></header><div class="pg-home-section-title"><span>主要挑战</span><small>选择下一段冒险</small></div><div class="pg-home-menu">${entries.slice(0, 3).map((entry) => entryMarkup(entry)).join('')}</div><div class="pg-home-section-title tools"><span>训练家工具</span><small>练习、设置与档案</small></div><div class="pg-home-tools">${entries.slice(3).map((entry) => entryMarkup(entry, true)).join('')}</div></section>`, '联盟大厅 · 选择你的下一段旅程');
   bindHubNavigation();
+}
+
+function renderTrainingHub(): void {
+  if (!progress) return;
+  renderFrame(`${hubNavigation('training')}<section class="pg-training-hero"><div><span>TRAINING FIELD</span><h2>训练场</h2><p>自由验证配招、命中、克制、会心和换人。训练结果不会写入任何正式档案。</p></div><b>NO SAVE<small>本场不保存</small></b></section><div class="pg-training-modes"><button class="pg-training-mode ${trainingMode === 'self' ? 'active' : ''}" data-training-mode="self"><span>SELF PRACTICE</span><strong>自我修行</strong><small>选择双方阵容与技能，并由你轮流控制双方行动。</small><i>${trainingMode === 'self' ? '✓' : '选择'}</i></button><button class="pg-training-mode ${trainingMode === 'ai' ? 'active' : ''}" data-training-mode="ai"><span>AI SCRIMMAGE</span><strong>实战演练</strong><small>只配置我方队伍，AI 从 PokeAPI 随机生成对手。</small><i>${trainingMode === 'ai' ? '✓' : '选择'}</i></button></div><div class="pg-training-size"><span>对战规模</span>${([1, 3, 6] as BattleSize[]).map((size) => `<button class="pg-choice ${trainingSize === size ? 'active' : ''}" data-training-size="${size}">${size}v${size}</button>`).join('')}</div><button class="pg-button primary pg-large-action" id="pg-start-training-setup" ${carriedPokemon.length < trainingSize ? 'disabled' : ''}>配置 ${trainingSize}v${trainingSize} 队伍 →</button>`, '训练场 · 自由测试，不保存进度');
+  bindHubNavigation();
+  body().querySelectorAll<HTMLButtonElement>('[data-training-mode]').forEach((button) => button.addEventListener('click', () => {
+    trainingMode = button.dataset.trainingMode as TrainingMode;
+    renderTrainingHub();
+  }));
+  body().querySelectorAll<HTMLButtonElement>('[data-training-size]').forEach((button) => button.addEventListener('click', () => {
+    trainingSize = Number(button.dataset.trainingSize) as BattleSize;
+    renderTrainingHub();
+  }));
+  body().querySelector<HTMLButtonElement>('#pg-start-training-setup')?.addEventListener('click', () => {
+    void beginPreparation({ purpose: 'training', size: trainingSize, trainingMode });
+  });
 }
 
 function renderDifficultySettings(): void {
@@ -227,7 +279,8 @@ function renderGymHub(): void {
     const current = !cleared && index === progress!.badges.length;
     const record = progress!.gymRecords[gym.id];
     const position = positions[index];
-    return `<button class="pg-map-node ${locked ? 'locked' : ''} ${cleared ? 'cleared' : ''} ${current ? 'current' : ''}" data-gym-id="${gym.id}" ${locked ? 'disabled' : ''} style="--node-left:${position.left}%;--node-top:${position.top}%;--gym-accent:${gym.accent}" aria-label="${escapeHtml(gym.name)}，${locked ? '尚未解锁' : cleared ? '已获得徽章' : '当前可挑战'}"><i>${locked ? '🔒' : cleared ? '✓' : gym.order}</i><span><strong>${escapeHtml(gym.name)}</strong><small>${locked ? '尚未解锁' : cleared ? `${gym.badgeName} · ${record?.bestScore ?? 0} 分` : '当前目的地'}</small></span></button>`;
+    const edgeClass = `${[2, 3, 4].includes(index) ? 'edge-right' : ''} ${[4, 5].includes(index) ? 'edge-bottom' : ''}`;
+    return `<button class="pg-map-node ${edgeClass} ${locked ? 'locked' : ''} ${cleared ? 'cleared' : ''} ${current ? 'current' : ''}" data-gym-id="${gym.id}" ${locked ? 'disabled' : ''} style="--node-left:${position.left}%;--node-top:${position.top}%;--gym-accent:${gym.accent}" aria-label="${escapeHtml(gym.name)}，${locked ? '尚未解锁' : cleared ? '已获得徽章' : '当前可挑战'}"><i>${locked ? '🔒' : cleared ? '✓' : gym.order}</i><span><strong>${escapeHtml(gym.name)}</strong><small>${locked ? '尚未解锁' : cleared ? `${gym.badgeName} · ${record?.bestScore ?? 0} 分` : '当前目的地'}</small></span></button>`;
   }).join('');
   const fallback = gyms.map((gym, index) => {
     const locked = index > progress!.badges.length;
@@ -256,6 +309,7 @@ function renderGymDetail(gym: GymConfig): void {
 
 async function beginPreparation(context: PreparationContext): Promise<void> {
   preparation = context;
+  if (context.purpose === 'training') trainingEnemies = [];
   selectedTeam = [];
   preparedTeam = [];
   preparingIndex = 0;
@@ -278,9 +332,11 @@ function communityPokemonCard(pokemon: CommunityPokemon, index: number): string 
 function renderRosterSelection(): void {
   if (!preparation) return;
   const ready = selectedTeam.length === preparation.size;
-  const title = preparation.purpose === 'adventure' ? '登记连战六人队' : preparation.purpose === 'tournament' ? '登记本轮大赛队伍' : `准备挑战 ${selectedGym.name}`;
+  const title = preparation.purpose === 'adventure' ? '登记连战六人队'
+    : preparation.purpose === 'tournament' ? '登记本轮大赛队伍'
+      : preparation.purpose === 'training' ? `配置训练场 ${preparation.size} 人队伍` : `准备挑战 ${selectedGym.name}`;
   renderFrame(`<div class="pg-section-heading"><div><span>TEAM REGISTRATION</span><h3>${escapeHtml(title)}</h3><p>按顺序选择 ${preparation.size} 只；开战后成员和技能将锁定。</p></div><button class="pg-button" id="pg-cancel-preparation">取消</button></div><div class="pg-grid">${carriedPokemon.map(communityPokemonCard).join('')}</div><div class="pg-team-footer"><span class="pg-muted">已选择 ${selectedTeam.length}/${preparation.size}</span><button class="pg-button primary" id="pg-prepare-moves" ${ready ? '' : 'disabled'}>逐只配置技能 →</button></div>`);
-  body().querySelector<HTMLButtonElement>('#pg-cancel-preparation')?.addEventListener('click', () => renderHub(preparation?.purpose === 'gym' ? 'gyms' : preparation?.purpose === 'adventure' ? 'adventure' : 'tournament'));
+  body().querySelector<HTMLButtonElement>('#pg-cancel-preparation')?.addEventListener('click', () => renderHub(preparation?.purpose === 'gym' ? 'gyms' : preparation?.purpose === 'adventure' ? 'adventure' : preparation?.purpose === 'tournament' ? 'tournament' : 'training'));
   body().querySelectorAll<HTMLButtonElement>('[data-pokemon-index]').forEach((button) => button.addEventListener('click', () => {
     const pokemon = carriedPokemon[Number(button.dataset.pokemonIndex)];
     if (!pokemon) return;
@@ -322,7 +378,10 @@ function renderMoveSelection(source: MoveOptionsResponse['source']): void {
   const artwork = safeImageUrl(selectedArtworkUrl ?? selectedPokemon.spriteUrl);
   const fallback = safeImageUrl(selectedPokemon.spriteUrl);
   const last = preparingIndex === selectedTeam.length - 1;
-  renderFrame(`<div class="pg-section-heading"><div><span>MOVE SET · ${preparingIndex + 1}/${selectedTeam.length}</span><h3>配置 ${escapeHtml(label)}</h3><p>选择四个技能；${preparation.purpose === 'adventure' ? '连战开始后无法更改。' : '本场战斗结束后解除锁定。'}</p></div><button class="pg-button" id="pg-back-roster">重新选队</button></div><div class="pg-preparation-progress">${selectedTeam.map((pokemon, index) => `<span class="${index < preparingIndex ? 'done' : index === preparingIndex ? 'active' : ''}">${index + 1}<b>${escapeHtml(pokemon.nickname || pokemon.name)}</b></span>`).join('')}</div><div class="pg-loadout"><aside class="pg-loadout-pokemon">${artwork ? `<img src="${escapeHtml(artwork)}" ${fallback ? `data-fallback-src="${escapeHtml(fallback)}"` : ''} alt="">` : ''}<div class="pg-loadout-name"><span>第 ${preparingIndex + 1} 位</span><strong>${escapeHtml(label)}</strong><small>LV.${selectedPokemon.level}</small>${typeBadges(selectedPokemon.types)}</div></aside><section><div class="pg-moves">${moveOptions.map((move) => `<button class="pg-move ${selectedMoveIds.has(move.id) ? 'selected' : ''}" data-move-id="${escapeHtml(move.id)}"><span class="pg-move-type">${escapeHtml(typeLabel(move.type))}</span><div class="pg-move-name">${escapeHtml(move.displayName)}</div><div class="pg-move-meta">${escapeHtml(moveSummary(move))} · 命中 ${move.accuracy}%</div><i>${selectedMoveIds.has(move.id) ? '✓' : '+'}</i></button>`).join('')}</div><div class="pg-loadout-footer"><span class="pg-muted">${selectedMoveIds.size}/4 · ${source === 'fallback' ? '本地技能' : 'PokeAPI'}</span><button class="pg-button primary" id="pg-confirm-loadout" ${selectedMoveIds.size === 4 ? '' : 'disabled'}>${last ? '确认登记 →' : '保存并配置下一只 →'}</button></div></section></div>`);
+  const sourceLabel = source === 'fallback' ? '本地技能' : source === 'mixed' ? 'PokeAPI · 含本地补足' : 'PokeAPI';
+  const moves = moveOptions.map((move) => `<button class="${selectedMoveIds.has(move.id) ? 'selected' : ''}" data-move-id="${escapeHtml(move.id)}"><strong>${escapeHtml(move.displayName)}${move.source === 'fallback' ? '<em>本地补足</em>' : ''}</strong><small>${escapeHtml(typeLabel(move.type))} · ${escapeHtml(moveSummary(move))} · 命中 ${move.accuracy}%</small>${moveTooltipMarkup(move)}</button>`).join('');
+  const progressMarkup = selectedTeam.map((pokemon, index) => `<span class="${index < preparingIndex ? 'done' : index === preparingIndex ? 'active' : ''}">${index + 1}<b>${escapeHtml(pokemon.nickname || pokemon.name)}</b></span>`).join('');
+  renderFrame(`<div class="pg-section-heading"><div><span>MOVE SET · ${preparingIndex + 1}/${selectedTeam.length}</span><h3>配置我方技能</h3><p>选择四个技能；将鼠标悬停在技能上可查看详细效果。${preparation.purpose === 'adventure' ? '连战开始后无法更改。' : '本场战斗结束后解除锁定。'}</p></div><button class="pg-button" id="pg-back-roster">重新选队</button></div><div class="pg-preparation-progress">${progressMarkup}</div><article class="pg-training-enemy pg-player-move-card"><header>${artwork ? `<img src="${escapeHtml(artwork)}" ${fallback ? `data-fallback-src="${escapeHtml(fallback)}"` : ''} alt="">` : '<i>?</i>'}<span><strong>${escapeHtml(label)}</strong><small>No.${selectedPokemon.pokedexNo} · LV.${selectedPokemon.level}</small>${typeBadges(selectedPokemon.types)}</span><b class="pg-player-slot">第 ${preparingIndex + 1} 位</b></header><div class="pg-training-enemy-moves">${moves}</div><footer class="pg-player-loadout-footer"><span>${selectedMoveIds.size}/4 技能 · ${sourceLabel}</span><button class="pg-button primary" id="pg-confirm-loadout" ${selectedMoveIds.size === 4 ? '' : 'disabled'}>${last ? '确认登记 →' : '保存并配置下一只 →'}</button></footer></article>`);
   body().querySelector<HTMLButtonElement>('#pg-back-roster')?.addEventListener('click', renderRosterSelection);
   body().querySelectorAll<HTMLButtonElement>('[data-move-id]').forEach((button) => button.addEventListener('click', () => {
     const id = button.dataset.moveId ?? '';
@@ -336,11 +395,112 @@ function renderMoveSelection(source: MoveOptionsResponse['source']): void {
 function toBattlePokemon(fighter: PreparedFighter): BattlePokemon {
   const pokemon = fighter.pokemon;
   return {
-    instanceId: `community-${pokemon.sourceId}`, name: pokemon.nickname || pokemon.name, level: pokemon.level,
+    instanceId: `community-${pokemon.sourceId}`, name: pokemon.nickname || pokemon.name, level: Math.max(1, Math.min(100, pokemon.level)),
     types: pokemon.types.map(normalizeType), stats: { ...pokemon.stats }, maxHp: Math.max(1, pokemon.hpMax, pokemon.stats.hp),
     hp: Math.max(1, pokemon.hpMax, pokemon.stats.hp), spriteUrl: fighter.artworkUrl ?? pokemon.spriteUrl,
     moves: fighter.moves.slice(0, 4),
   };
+}
+
+function trainingPokemonToBattle(
+  response: TrainingPokemonResponse, level: number, index: number, prefix: string, selectedIds = response.moves.defaults,
+): BattlePokemon {
+  const safeLevel = Math.max(1, Math.round(level));
+  const stats = opponentStats(safeLevel, response.profile.battleRole, response.profile.speedBias);
+  const selected = new Set(selectedIds);
+  return {
+    instanceId: `${prefix}-${response.profile.pokedexNo}-${index}`,
+    name: response.profile.name,
+    level: safeLevel,
+    types: response.profile.types.map(normalizeType),
+    stats,
+    maxHp: stats.hp,
+    hp: stats.hp,
+    spriteUrl: response.profile.spriteUrl,
+    moves: fillMoves(response.moves.options.filter((move) => selected.has(move.id)), response.profile.types),
+    battleRole: response.profile.battleRole,
+    speedBias: response.profile.speedBias,
+  };
+}
+
+function startTrainingBattle(
+  players: BattlePokemon[], opponents: BattlePokemon[], mode: TrainingMode, seed: number,
+): void {
+  const levels = opponents.map((pokemon) => pokemon.level);
+  engine = new BattleEngine(players, opponents, seed, { opponentControl: mode === 'self' ? 'manual' : 'ai' });
+  matchContext = {
+    kind: 'training', targetId: `training-${mode}`, battleSize: players.length, trainingMode: mode, trainingSeed: seed,
+    trainingFallbackMoves: opponents.flatMap((pokemon) => pokemon.moves).filter((move) => move.source === 'fallback').length,
+    difficulty: progress?.settings.battleDifficulty ?? 'easy', playerBenchmark: calculateTeamBenchmark(players),
+    opponentLevelMin: Math.min(...levels), opponentLevelMax: Math.max(...levels),
+  };
+  matchSettled = false;
+  animationLocked = false;
+  pendingManualPlayerAction = null;
+  renderBattle();
+}
+
+async function startAiTraining(players: BattlePokemon[], size: BattleSize): Promise<void> {
+  const seed = crypto.getRandomValues(new Uint32Array(1))[0];
+  const difficulty = progress?.settings.battleDifficulty ?? 'easy';
+  const levels = distributeOpponentLevels(calculateTeamBenchmark(players), difficulty, size);
+  renderLoading(`正在按随机种子 ${seed} 生成 AI 队伍……`);
+  try {
+    const responses = await sendRandomTrainingTeam(size, levels, seed);
+    const opponents = responses.map((response, index) => trainingPokemonToBattle(response, levels[index], index, 'training-ai'));
+    startTrainingBattle(players, opponents, 'ai', seed);
+  } catch (error) {
+    renderError(error instanceof Error ? error.message : 'AI 随机队伍生成失败', () => { void startAiTraining(players, size); });
+  }
+}
+
+function renderTrainingEnemyBuilder(): void {
+  if (!preparation || preparation.purpose !== 'training') return;
+  const ready = trainingEnemies.length === preparation.size && trainingEnemies.every((enemy) => enemy.selectedMoveIds.size === 4);
+  const cards = trainingEnemies.map((enemy, index) => {
+    const art = safeImageUrl(enemy.profile.spriteUrl);
+    const fallbackCount = enemy.moves.options.filter((move) => move.source === 'fallback').length;
+    const sourceLabel = enemy.moves.source === 'fallback' ? '本地备用技能' : enemy.moves.source === 'mixed' ? `PokeAPI · ${fallbackCount} 个本地补足` : 'PokeAPI';
+    return `<article class="pg-training-enemy"><header>${art ? `<img src="${escapeHtml(art)}" alt="">` : '<i>?</i>'}<span><strong>${escapeHtml(enemy.profile.name)}</strong><small>No.${enemy.profile.pokedexNo} · LV.${enemy.level}</small>${typeBadges(enemy.profile.types)}</span><button data-training-remove="${index}" aria-label="移除">×</button></header><div class="pg-training-enemy-moves">${enemy.moves.options.map((move) => `<button class="${enemy.selectedMoveIds.has(move.id) ? 'selected' : ''}" data-training-enemy="${index}" data-training-move="${escapeHtml(move.id)}"><strong>${escapeHtml(move.displayName)}${move.source === 'fallback' ? '<em>本地补足</em>' : ''}</strong><small>${escapeHtml(moveSummary(move))}</small>${moveTooltipMarkup(move)}</button>`).join('')}</div><footer>${enemy.selectedMoveIds.size}/4 技能 · ${sourceLabel}</footer></article>`;
+  }).join('');
+  const canAdd = trainingEnemies.length < preparation.size;
+  renderFrame(`${hubNavigation('training')}<div class="pg-section-heading"><div><span>SELF PRACTICE · OPPONENT SETUP</span><h3>配置敌方 ${preparation.size} 人队伍</h3><p>按全国图鉴编号或 PokeAPI 英文名称搜索；等级在加入队伍后锁定，需修改时可移除重选。</p></div><button class="pg-button" id="pg-training-reselect-player">重选我方</button></div><form class="pg-training-search" id="pg-training-search"><label><span>宝可梦编号 / 英文名</span><input name="query" placeholder="例如 25 或 pikachu" required ${canAdd ? '' : 'disabled'}></label><label><span>等级</span><input name="level" type="number" min="1" max="100" value="50" required ${canAdd ? '' : 'disabled'}></label><button class="pg-button primary" ${canAdd ? '' : 'disabled'}>搜索并加入</button></form><div class="pg-training-enemy-list">${cards || '<div class="pg-history-empty">尚未添加敌方宝可梦。</div>'}</div><div class="pg-team-footer"><span class="pg-muted">敌方队伍 ${trainingEnemies.length}/${preparation.size} · 每只选择四个技能</span><button class="pg-button primary" id="pg-start-self-training" ${ready ? '' : 'disabled'}>开始自我修行 →</button></div>`, '训练场 · 配置敌方队伍');
+  bindHubNavigation();
+  body().querySelector<HTMLButtonElement>('#pg-training-reselect-player')?.addEventListener('click', renderRosterSelection);
+  body().querySelector<HTMLFormElement>('#pg-training-search')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!preparation || trainingEnemies.length >= preparation.size) return;
+    const form = event.currentTarget;
+    if (!(form instanceof HTMLFormElement)) return;
+    const data = new FormData(form);
+    const query = String(data.get('query') ?? '').trim();
+    const level = Math.max(1, Math.min(100, Number(data.get('level') ?? 50)));
+    renderLoading(`正在从 PokeAPI 查询 ${query}……`);
+    void sendTrainingPokemon(query, level).then((response) => {
+      trainingEnemies.push({ ...response, level, selectedMoveIds: new Set(response.moves.defaults) });
+      renderTrainingEnemyBuilder();
+    }).catch((error) => renderError(error instanceof Error ? error.message : '宝可梦查询失败', renderTrainingEnemyBuilder));
+  });
+  body().querySelectorAll<HTMLButtonElement>('[data-training-remove]').forEach((button) => button.addEventListener('click', () => {
+    trainingEnemies.splice(Number(button.dataset.trainingRemove), 1);
+    renderTrainingEnemyBuilder();
+  }));
+  body().querySelectorAll<HTMLButtonElement>('[data-training-enemy][data-training-move]').forEach((button) => button.addEventListener('click', () => {
+    const enemy = trainingEnemies[Number(button.dataset.trainingEnemy)];
+    const id = button.dataset.trainingMove ?? '';
+    if (!enemy) return;
+    if (enemy.selectedMoveIds.has(id)) enemy.selectedMoveIds.delete(id);
+    else if (enemy.selectedMoveIds.size < 4) enemy.selectedMoveIds.add(id);
+    renderTrainingEnemyBuilder();
+  }));
+  body().querySelector<HTMLButtonElement>('#pg-start-self-training')?.addEventListener('click', () => {
+    if (!preparation || !ready) return;
+    const players = preparedTeam.map(toBattlePokemon);
+    const opponents = trainingEnemies.map((enemy, index) => trainingPokemonToBattle(
+      enemy, enemy.level, index, 'training-self', [...enemy.selectedMoveIds],
+    ));
+    startTrainingBattle(players, opponents, 'self', crypto.getRandomValues(new Uint32Array(1))[0]);
+  });
 }
 
 function confirmLoadout(): void {
@@ -376,6 +536,15 @@ async function finishPreparation(): Promise<void> {
       renderAdventureHub();
     } catch (error) {
       renderError(error instanceof Error ? error.message : '连战创建失败', () => { void finishPreparation(); });
+    }
+    return;
+  }
+  if (preparation.purpose === 'training') {
+    if (preparation.trainingMode === 'ai') {
+      await startAiTraining(players, preparation.size);
+    } else {
+      trainingEnemies = [];
+      renderTrainingEnemyBuilder();
     }
     return;
   }
@@ -502,15 +671,27 @@ function snapshotTeamMarkup(team: BattlePokemonSnapshot[], emptyMessage: string)
   if (!team.length) return `<div class="pg-history-empty">${escapeHtml(emptyMessage)}</div>`;
   return `<div class="pg-snapshot-team">${team.map((pokemon) => {
     const art = safeImageUrl(pokemon.spriteUrl);
-    return `<article class="pg-snapshot-card ${pokemon.fainted ? 'fainted' : ''}">${art ? `<img src="${escapeHtml(art)}" alt="">` : '<div class="pg-snapshot-placeholder">?</div>'}<div class="pg-snapshot-copy"><header><span><strong>${escapeHtml(pokemon.name)}</strong><small>LV.${pokemon.level}</small></span>${typeBadges(pokemon.types)}</header><div class="pg-snapshot-hp"><span>HP ${pokemon.hp}/${pokemon.maxHp}</span>${hpBar(pokemon.hp, pokemon.maxHp)}</div><div class="pg-snapshot-moves">${pokemon.moves.map((move) => `<span>${escapeHtml(move.displayName)}<i>${escapeHtml(typeLabel(move.type))}</i></span>`).join('')}</div></div><b>${pokemon.fainted ? '倒下' : '幸存'}</b></article>`;
+    return `<article class="pg-snapshot-card ${pokemon.fainted ? 'fainted' : ''}">${art ? `<img src="${escapeHtml(art)}" alt="">` : '<div class="pg-snapshot-placeholder">?</div>'}<div class="pg-snapshot-copy"><header><span><strong>${escapeHtml(pokemon.name)}</strong><small>LV.${pokemon.level}</small></span>${typeBadges(pokemon.types)}</header><div class="pg-snapshot-hp"><span>HP ${pokemon.hp}/${pokemon.maxHp}</span>${hpBar(pokemon.hp, pokemon.maxHp)}</div><div class="pg-snapshot-moves">${pokemon.moves.map((move) => `<span title="${escapeHtml(moveEffectSummary(move))}">${escapeHtml(move.displayName)}<i>${escapeHtml(typeLabel(move.type))}</i></span>`).join('')}</div></div><b>${pokemon.fainted ? '倒下' : '幸存'}</b></article>`;
   }).join('')}</div>`;
+}
+
+function achievementAwardsMarkup(
+  achievements: BattleAchievementAward[] | undefined, context: 'result' | 'history' | 'training',
+): string {
+  if (!achievements?.length) return '';
+  const bonus = achievements.reduce((total, achievement) => total + achievement.points, 0);
+  const heading = context === 'training' ? '训练场成就预览' : '本场勋章';
+  const suffix = context === 'training' ? '正式战斗可获得' : '成就奖励';
+  return `<section class="pg-achievement-awards ${context}"><header><span>${heading}</span><b>${suffix} +${bonus}</b></header><div>${achievements.map((achievement) => `<article><i>${escapeHtml(achievement.symbol)}</i><span><strong>${escapeHtml(achievement.title)}</strong><small>${escapeHtml(achievement.description)}</small></span><b>+${achievement.points}</b></article>`).join('')}</div></section>`;
 }
 
 function historyDetailMarkup(entry: BattleHistoryEntry): string {
   const score = entry.scoreBreakdown
     ? `<div class="pg-history-score-breakdown">${entry.scoreBreakdown.items.map((item) => `<span><b>${escapeHtml(item.label)}</b><small>${escapeHtml(item.detail)}</small><strong>${item.earned}</strong></span>`).join('')}</div>`
     : '<div class="pg-history-legacy">旧版本仅保存综合分数，没有保存评分明细。</div>';
-  return `<div class="pg-history-detail"><div class="pg-history-detail-head"><div><span>${entry.won ? 'VICTORY' : 'DEFEAT'}</span><strong>${escapeHtml(historyModeName(entry))}</strong><small>${battleDifficultyLabels[entry.difficulty]} · 对手 LV.${entry.opponentLevelMin}–${entry.opponentLevelMax} · ${entry.turns} 回合</small></div><b>${entry.score}<small>总分</small></b></div>${score}<section><h4>我的参战队伍</h4>${snapshotTeamMarkup(entry.playerTeamSnapshot, '旧版本未保存玩家阵容。')}</section><section><h4>对手阵容</h4>${snapshotTeamMarkup(entry.opponentTeamSnapshot, '旧版本未保存对手阵容。')}</section></div>`;
+  const achievements = achievementAwardsMarkup(entry.achievements, 'history');
+  const scoreDetail = entry.achievementBonus ? `基础 ${entry.baseScore ?? entry.score - entry.achievementBonus} + 成就 ${entry.achievementBonus}` : `${entry.turns} 回合`;
+  return `<div class="pg-history-detail"><div class="pg-history-detail-head ${entry.won ? 'win' : 'loss'}"><div><span>${entry.won ? 'VICTORY' : 'DEFEAT'}</span><strong>${escapeHtml(historyModeName(entry))}</strong><small>${battleDifficultyLabels[entry.difficulty]} · 对手 LV.${entry.opponentLevelMin}–${entry.opponentLevelMax} · ${scoreDetail}</small></div><b>${entry.score}<small>总分</small></b></div>${score}${achievements}<section><h4>我的参战队伍</h4>${snapshotTeamMarkup(entry.playerTeamSnapshot, '旧版本未保存玩家阵容。')}</section><section><h4>对手阵容</h4>${snapshotTeamMarkup(entry.opponentTeamSnapshot, '旧版本未保存对手阵容。')}</section></div>`;
 }
 
 function renderHistory(): void {
@@ -530,9 +711,10 @@ function renderHistory(): void {
 
 function fighterStatus(pokemon: BattlePokemon, opponent = false, frame?: BattleFrame): string {
   const ratio = Math.max(0, Math.min(100, pokemon.hp / Math.max(1, pokemon.maxHp) * 100));
-  const damaged = frame?.type === 'damage' && frame.targetInstanceId === pokemon.instanceId;
+  const damaged = (frame?.type === 'damage' || frame?.type === 'residual') && frame.targetInstanceId === pokemon.instanceId;
   const beforeRatio = damaged ? Math.max(0, Math.min(100, (frame.hpBefore ?? pokemon.hp) / Math.max(1, pokemon.maxHp) * 100)) : ratio;
-  return `<div class="pg-fighter-status ${opponent ? 'opponent' : 'player'}"><div class="pg-fighter-title"><div><span>${opponent ? 'OPPONENT' : 'YOUR POKÉMON'}</span><strong>${escapeHtml(pokemon.name)}</strong></div><b>LV.${pokemon.level}</b></div>${typeBadges(pokemon.types)}<div class="pg-hp-label"><span>HP</span><strong>${pokemon.hp}/${pokemon.maxHp}</strong></div><div class="pg-hp-battle ${damaged ? 'dropping' : ''}" style="--hp-before:${beforeRatio}%;--hp-after:${ratio}%"><span style="width:${ratio}%"></span></div></div>`;
+  const status = pokemon.status ? { burn: '灼伤', poison: '中毒', paralysis: '麻痹', sleep: '睡眠', freeze: '冰冻' }[pokemon.status] : '';
+  return `<div class="pg-fighter-status ${opponent ? 'opponent' : 'player'}"><div class="pg-fighter-title"><div><span>${opponent ? 'OPPONENT' : 'YOUR POKÉMON'}</span><strong>${escapeHtml(pokemon.name)}</strong></div><b>LV.${pokemon.level}</b></div><div class="pg-fighter-tags">${typeBadges(pokemon.types)}${status ? `<em class="pg-battle-ailment ${pokemon.status}">${status}</em>` : ''}</div><div class="pg-hp-label"><span>HP</span><strong>${pokemon.hp}/${pokemon.maxHp}</strong></div><div class="pg-hp-battle ${damaged ? 'dropping' : ''}" style="--hp-before:${beforeRatio}%;--hp-after:${ratio}%"><span style="width:${ratio}%"></span></div></div>`;
 }
 
 function arenaPokemon(pokemon: BattlePokemon, opponent = false): string {
@@ -550,6 +732,37 @@ function switchChoices(state: BattleState, forced: boolean): string {
     const art = safeImageUrl(pokemon.spriteUrl);
     return `<button class="pg-switch-choice" data-switch-index="${index}">${art ? `<img src="${escapeHtml(art)}" alt="">` : ''}<span><strong>${escapeHtml(pokemon.name)}</strong><small>HP ${pokemon.hp}/${pokemon.maxHp}</small></span><i>换上</i></button>`;
   }).join('')}</div></div>`;
+}
+
+function opponentSwitchChoices(state: BattleState, forced: boolean): string {
+  return `<div class="pg-switch-panel ${forced ? 'forced' : ''}"><div class="pg-switch-title"><span>${forced ? 'OPPONENT REPLACEMENT' : 'OPPONENT SWITCH'}</span><strong>${forced ? '请选择敌方下一只精灵' : '让敌方主动换人'}</strong></div><div class="pg-switch-grid">${state.opponentTeam.map((pokemon, index) => {
+    if (index === state.activeOpponentIndex || pokemon.hp <= 0) return '';
+    const art = safeImageUrl(pokemon.spriteUrl);
+    return `<button class="pg-switch-choice" data-opponent-switch-index="${index}">${art ? `<img src="${escapeHtml(art)}" alt="">` : ''}<span><strong>${escapeHtml(pokemon.name)}</strong><small>HP ${pokemon.hp}/${pokemon.maxHp}</small></span><i>换上</i></button>`;
+  }).join('')}</div></div>`;
+}
+
+function manualActionPanel(state: BattleState): string {
+  const playerAction = pendingManualPlayerAction;
+  const choosingOpponent = playerAction !== null;
+  const actor: 'player' | 'opponent' = choosingOpponent ? 'opponent' : 'player';
+  const pokemon = actor === 'player' ? state.player : state.opponent;
+  const team = actor === 'player' ? state.playerTeam : state.opponentTeam;
+  const activeIndex = actor === 'player' ? state.activePlayerIndex : state.activeOpponentIndex;
+  const pendingLabel = playerAction?.type === 'move'
+    ? state.player.moves.find((move) => move.id === playerAction.moveId)?.displayName ?? '技能'
+    : '主动换人';
+  const selectedText = playerAction
+    ? `<small>我方行动已锁定：${escapeHtml(pendingLabel)}</small>`
+    : '<small>先选择我方行动，再选择敌方行动</small>';
+  const moves = pokemon.moves.map((move) => `<button class="pg-command" data-manual-actor="${actor}" data-manual-move="${escapeHtml(move.id)}"><span class="pg-command-type">${escapeHtml(typeLabel(move.type))}</span><strong>${escapeHtml(move.displayName)}</strong><small>${move.category === 'status' ? '变化招式' : `${move.category === 'physical' ? '物理' : '特殊'} · 威力 ${move.power}`} · 命中 ${move.accuracy}%</small><i>选择</i>${moveTooltipMarkup(move)}</button>`).join('');
+  const switches = team.length > 1 ? `<div class="pg-switch-panel"><div class="pg-switch-title"><span>SWITCH</span><strong>${actor === 'player' ? '我方' : '敌方'}主动换人（消耗本回合行动）</strong></div><div class="pg-switch-grid">${team.map((candidate, index) => {
+    if (index === activeIndex || candidate.hp <= 0) return '';
+    const art = safeImageUrl(candidate.spriteUrl);
+    return `<button class="pg-switch-choice" data-manual-actor="${actor}" data-manual-switch="${index}">${art ? `<img src="${escapeHtml(art)}" alt="">` : ''}<span><strong>${escapeHtml(candidate.name)}</strong><small>HP ${candidate.hp}/${candidate.maxHp}</small></span><i>换上</i></button>`;
+  }).join('')}</div></div>` : '';
+  const sideLabel = `<em class="pg-manual-side ${actor === 'player' ? 'player' : 'opponent'}">${actor === 'player' ? '我方' : '敌方'}</em>`;
+  return `<div class="pg-command-heading"><div><span>${actor === 'player' ? 'YOUR ACTION' : 'OPPONENT ACTION'}</span><strong>选择${sideLabel}本回合行动</strong></div>${selectedText}</div><div class="pg-command-grid">${moves}</div>${switches}${choosingOpponent ? '<button class="pg-button pg-manual-back" id="pg-manual-action-back">重新选择我方行动</button>' : ''}`;
 }
 
 function startBattle(
@@ -573,11 +786,20 @@ function startBattle(
 function renderBattle(displayState?: BattleState, frame?: BattleFrame): void {
   if (!engine || !matchContext) return;
   const state = displayState ?? engine.state;
+  const manualTraining = matchContext.kind === 'training' && matchContext.trainingMode === 'self';
   const log = state.events.slice(-8).map((event, index, events) => `<div class="${index === events.length - 1 ? 'latest' : ''}"><span>${String(index + 1).padStart(2, '0')}</span>${escapeHtml(event.message)}</div>`).join('');
-  const commands = `<div class="pg-command-heading"><div><span>COMMAND</span><strong>选择本回合行动</strong></div><small>对手也会判断克制并主动换人</small></div><div class="pg-command-grid">${state.player.moves.map((move) => `<button class="pg-command" data-battle-move="${escapeHtml(move.id)}" ${animationLocked ? 'disabled' : ''}><span class="pg-command-type">${escapeHtml(typeLabel(move.type))}</span><strong>${escapeHtml(move.displayName)}</strong><small>${move.category === 'physical' ? '物理' : '特殊'} · 威力 ${move.power} · 命中 ${move.accuracy}%</small><i>选择</i></button>`).join('')}</div>${state.playerTeam.length > 1 ? switchChoices(state, false) : ''}`;
-  const action = animationLocked ? '<div class="pg-battle-playing"><span></span><strong>行动演出中…</strong></div>' : state.ended ? '<div class="pg-battle-ended"><span>本场战斗已经结束</span><button class="pg-button primary" id="pg-settle-match">结算并保存 →</button></div>' : state.waitingForPlayerSwitch ? switchChoices(state, true) : commands;
+  const commands = `<div class="pg-command-heading"><div><span>COMMAND</span><strong>选择本回合行动</strong></div><small>悬停技能查看效果 · 对手只参考已经见过的招式</small></div><div class="pg-command-grid">${state.player.moves.map((move) => `<button class="pg-command" data-battle-move="${escapeHtml(move.id)}" ${animationLocked ? 'disabled' : ''}><span class="pg-command-type">${escapeHtml(typeLabel(move.type))}</span><strong>${escapeHtml(move.displayName)}</strong><small>${move.category === 'status' ? '变化招式' : `${move.category === 'physical' ? '物理' : '特殊'} · 威力 ${move.power}`} · 命中 ${move.accuracy}%</small><i>选择</i>${moveTooltipMarkup(move)}</button>`).join('')}</div>${state.playerTeam.length > 1 ? switchChoices(state, false) : ''}`;
+  const action = animationLocked ? '<div class="pg-battle-playing"><span></span><strong>行动演出中…</strong></div>'
+    : state.ended ? `<div class="pg-battle-ended"><span>本场战斗已经结束</span><button class="pg-button primary" id="pg-settle-match">${matchContext.kind === 'training' ? '查看训练结果' : '结算并保存'} →</button></div>`
+      : state.waitingForPlayerSwitch ? switchChoices(state, true)
+        : state.waitingForOpponentSwitch ? opponentSwitchChoices(state, true)
+          : manualTraining ? manualActionPanel(state) : commands;
   const frameClass = frame ? `pg-frame-${frame.type} pg-frame-${frame.actor ?? 'neutral'}` : '';
-  renderFrame(`<div class="pg-battle-view ${frameClass}"><div class="pg-battle-top"><div><span>${state.playerTeam.length} VS ${state.opponentTeam.length} · ${matchContext.kind.toUpperCase()} · ${battleDifficultyLabels[matchContext.difficulty]}</span><strong>${escapeHtml(matchContext.kind === 'gym' || matchContext.kind === 'adventure' ? gymById(matchContext.targetId)?.name ?? '道馆战' : '冠军大赛')}</strong><small>对手等级 LV.${matchContext.opponentLevelMin}–${matchContext.opponentLevelMax}</small></div><div class="pg-round"><small>ROUND</small><b>${String(state.turn + (state.ended ? 0 : 1)).padStart(2, '0')}</b></div></div><div class="pg-team-overview">${teamStrip(state.opponentTeam, state.activeOpponentIndex, true)}${teamStrip(state.playerTeam, state.activePlayerIndex)}</div><section class="pg-arena"><div class="pg-arena-glow"></div><div class="pg-arena-grid"></div><div class="pg-status-opponent">${fighterStatus(state.opponent, true, frame)}</div><div class="pg-status-player">${fighterStatus(state.player, false, frame)}</div>${arenaPokemon(state.opponent, true)}${arenaPokemon(state.player)}</section><section class="pg-battle-console"><div class="pg-log"><div class="pg-log-title"><span>LIVE</span> 战斗播报</div>${log || '<div class="latest"><span>00</span>战斗开始！</div>'}</div><div class="pg-actions">${action}</div></section></div>`, '队伍已锁定 · 战斗进行中');
+  const battleTitle = matchContext.kind === 'gym' || matchContext.kind === 'adventure'
+    ? gymById(matchContext.targetId)?.name ?? '道馆战'
+    : matchContext.kind === 'tournament' ? '冠军大赛' : matchContext.trainingMode === 'self' ? '自我修行' : '实战演练';
+  const fallbackNotice = matchContext.trainingFallbackMoves ? ` · ${matchContext.trainingFallbackMoves} 个敌方技能由本地补足` : '';
+  renderFrame(`<div class="pg-battle-view ${frameClass}"><div class="pg-battle-top"><div><span>${state.playerTeam.length} VS ${state.opponentTeam.length} · ${matchContext.kind.toUpperCase()} · ${battleDifficultyLabels[matchContext.difficulty]}</span><strong>${escapeHtml(battleTitle)}</strong><small>对手等级 LV.${matchContext.opponentLevelMin}–${matchContext.opponentLevelMax}${matchContext.trainingSeed !== undefined ? ` · SEED ${matchContext.trainingSeed}` : ''}${fallbackNotice}</small></div><div class="pg-round"><small>ROUND</small><b>${String(state.turn + (state.ended ? 0 : 1)).padStart(2, '0')}</b></div></div><div class="pg-team-overview">${teamStrip(state.opponentTeam, state.activeOpponentIndex, true)}${teamStrip(state.playerTeam, state.activePlayerIndex)}</div><section class="pg-arena"><div class="pg-arena-glow"></div><div class="pg-arena-grid"></div><div class="pg-status-opponent">${fighterStatus(state.opponent, true, frame)}</div><div class="pg-status-player">${fighterStatus(state.player, false, frame)}</div>${arenaPokemon(state.opponent, true)}${arenaPokemon(state.player)}</section><section class="pg-battle-console"><div class="pg-log"><div class="pg-log-title"><span>LIVE</span> 战斗播报</div>${log || '<div class="latest"><span>00</span>战斗开始！</div>'}</div><div class="pg-actions">${action}</div></section></div>`, matchContext.kind === 'training' ? '训练场 · 本场结果不会保存' : '队伍已锁定 · 战斗进行中');
   body().querySelectorAll<HTMLButtonElement>('[data-battle-move]').forEach((button) => button.addEventListener('click', () => {
     if (!engine || animationLocked) return;
     void playBattleResolution(engine.playTurn(button.dataset.battleMove ?? ''));
@@ -586,6 +808,32 @@ function renderBattle(displayState?: BattleState, frame?: BattleFrame): void {
     if (!engine || animationLocked) return;
     void playBattleResolution(engine.switchPlayer(Number(button.dataset.switchIndex)));
   }));
+  body().querySelectorAll<HTMLButtonElement>('[data-opponent-switch-index]').forEach((button) => button.addEventListener('click', () => {
+    if (!engine || animationLocked) return;
+    void playBattleResolution(engine.switchOpponent(Number(button.dataset.opponentSwitchIndex)));
+  }));
+  const chooseManualAction = (actor: 'player' | 'opponent', action: BattleAction) => {
+    if (!engine || animationLocked) return;
+    if (actor === 'player') {
+      pendingManualPlayerAction = action;
+      renderBattle();
+      return;
+    }
+    if (!pendingManualPlayerAction) return;
+    const playerAction = pendingManualPlayerAction;
+    pendingManualPlayerAction = null;
+    void playBattleResolution(engine.playManualTurn(playerAction, action));
+  };
+  body().querySelectorAll<HTMLButtonElement>('[data-manual-actor][data-manual-move]').forEach((button) => button.addEventListener('click', () => {
+    chooseManualAction(button.dataset.manualActor as 'player' | 'opponent', { type: 'move', moveId: button.dataset.manualMove ?? '' });
+  }));
+  body().querySelectorAll<HTMLButtonElement>('[data-manual-actor][data-manual-switch]').forEach((button) => button.addEventListener('click', () => {
+    chooseManualAction(button.dataset.manualActor as 'player' | 'opponent', { type: 'switch', teamIndex: Number(button.dataset.manualSwitch) });
+  }));
+  body().querySelector<HTMLButtonElement>('#pg-manual-action-back')?.addEventListener('click', () => {
+    pendingManualPlayerAction = null;
+    renderBattle();
+  });
   body().querySelector<HTMLButtonElement>('#pg-settle-match')?.addEventListener('click', () => { void settleMatch(); });
 }
 
@@ -606,7 +854,12 @@ async function playBattleResolution(resolution: { state: BattleState; frames: Ba
 
 async function settleMatch(): Promise<void> {
   if (!engine || !matchContext || matchSettled) return;
-  const result = engine.result();
+  const result = engine.result({ awardAchievements: matchContext.kind !== 'training' });
+  if (matchContext.kind === 'training') {
+    matchSettled = true;
+    renderMatchResult(result);
+    return;
+  }
   renderLoading('正在保存本场结果……');
   try {
     const metadata: BattleMetadata = {
@@ -625,16 +878,21 @@ async function settleMatch(): Promise<void> {
 
 function renderMatchResult(result: BattleResult): void {
   if (!matchContext) return;
-  const destination: HubTab = matchContext.kind === 'gym' ? 'gyms' : matchContext.kind === 'adventure' ? 'adventure' : 'tournament';
-  const extra = matchContext.kind === 'gym' && result.won && matchContext.battleSize === 1 ? '练习赛获胜，本场不授予徽章。' : matchContext.kind === 'adventure' ? (progress?.adventure.activeRun?.status === 'active' ? '幸存状态已保存，下一馆可以重新安排出战顺序。' : progress?.adventure.activeRun?.status === 'completed' ? '八馆连战完成，奖杯已经记录。' : '本次八馆连战结束。') : matchContext.kind === 'tournament' ? (progress?.tournament.activeRun?.status === 'champion' ? '冠军加冕：你成为了本届冠军！' : progress?.tournament.activeRun?.status === 'eliminated' ? '本届赛事已经结束。' : '晋级成功，下一轮可以重新组队。') : result.won ? '道馆挑战完成。' : '整备队伍后可以再次发起挑战。';
+  const destination: HubTab = matchContext.kind === 'gym' ? 'gyms' : matchContext.kind === 'adventure' ? 'adventure' : matchContext.kind === 'tournament' ? 'tournament' : 'training';
+  const extra = matchContext.kind === 'training' ? '训练结果仅供本次查看，没有写入徽章、赛事或历史战绩。' : matchContext.kind === 'gym' && result.won && matchContext.battleSize === 1 ? '练习赛获胜，本场不授予徽章。' : matchContext.kind === 'adventure' ? (progress?.adventure.activeRun?.status === 'active' ? '幸存状态已保存，下一馆可以重新安排出战顺序。' : progress?.adventure.activeRun?.status === 'completed' ? '八馆连战完成，奖杯已经记录。' : '本次八馆连战结束。') : matchContext.kind === 'tournament' ? (progress?.tournament.activeRun?.status === 'champion' ? '冠军加冕：你成为了本届冠军！' : progress?.tournament.activeRun?.status === 'eliminated' ? '本届赛事已经结束。' : '晋级成功，下一轮可以重新组队。') : result.won ? '道馆挑战完成。' : '整备队伍后可以再次发起挑战。';
   const fallbackItems = [
     { label: '战斗结果', detail: result.won ? '取得胜利' : '本场落败', earned: result.won ? 40 : 0, maximum: 40 },
     { label: '综合表现', detail: `${result.turns} 回合`, earned: result.score - (result.won ? 40 : 0), maximum: 60 },
   ];
   const items = result.scoreBreakdown?.items ?? fallbackItems;
   const ledger = items.map((item) => `<div class="pg-result-ledger-row"><span><strong>${escapeHtml(item.label)}</strong><small>${escapeHtml(item.detail)} · 最高 ${item.maximum}</small></span><b>${item.earned}</b></div>`).join('');
+  const stats = result.achievementStats;
+  const achievements = achievementAwardsMarkup(result.achievements, matchContext.kind === 'training' ? 'training' : 'result');
+  const trainingStats = matchContext.kind === 'training' && stats ? `<div class="pg-training-result-stats"><span><b>${stats.playerCriticalHits}</b><small>我方会心</small></span><span><b>${stats.playerMisses}</b><small>我方未命中</small></span><span><b>${stats.superEffectiveHits}</b><small>效果拔群</small></span><span><b>${stats.playerVoluntarySwitches}</b><small>主动换人</small></span><span><b>${stats.playerDamageTaken}</b><small>承受伤害</small></span><span><b>${stats.playerSurvivors}/${result.playerTeamSnapshot.length}</b><small>最终幸存</small></span></div>` : '';
+  const trainingEvents = matchContext.kind === 'training' ? `<div class="pg-training-event-summary"><span>事件摘要</span>${result.events.filter((event) => ['critical', 'miss', 'damage', 'faint', 'switch', 'status'].includes(event.type)).slice(-12).map((event) => `<p>${escapeHtml(event.message)}</p>`).join('') || '<p>本场没有可摘要的特殊事件。</p>'}</div>` : '';
   const lineup = (team: BattlePokemonSnapshot[], label: string) => `<div class="pg-result-lineup"><span>${label}</span><div>${team.map((pokemon) => { const art = safeImageUrl(pokemon.spriteUrl); return `<i class="${pokemon.fainted ? 'fainted' : ''}" title="${escapeHtml(pokemon.name)} · HP ${pokemon.hp}/${pokemon.maxHp}">${art ? `<img src="${escapeHtml(art)}" alt="">` : '?'}<b>${pokemon.hp}</b></i>`; }).join('')}</div></div>`;
-  renderFrame(`<section class="pg-result-report ${result.won ? 'victory' : 'defeat'}"><header><div><span>${result.won ? 'VICTORY REPORT' : 'BATTLE REPORT'}</span><h2>${result.won ? '本场胜利' : '本场落败'}</h2><p>${escapeHtml(extra)}</p></div><div class="pg-result-seal"><small>SCORE</small><strong>${result.score}</strong></div></header><div class="pg-result-ledger">${ledger}<div class="pg-result-total"><span>联盟战斗评分</span><strong>${result.score}</strong></div></div><div class="pg-result-teams">${lineup(result.playerTeamSnapshot, '我的队伍')}${lineup(result.opponentTeamSnapshot, '对手队伍')}</div><footer><span>${battleDifficultyLabels[matchContext.difficulty]} · 对手 LV.${matchContext.opponentLevelMin}–${matchContext.opponentLevelMax}</span><button class="pg-button primary" id="pg-result-continue">返回${destination === 'gyms' ? '道馆地图' : destination === 'adventure' ? '连战休息点' : '大赛签表'} →</button></footer></section>`, '联盟战报 · 结算已保存');
+  const totalDetail = matchContext.kind === 'training' ? '训练场不计成就奖励' : `基础 ${result.baseScore ?? result.score} + 成就 ${result.achievementBonus ?? 0}`;
+  renderFrame(`<section class="pg-result-report ${result.won ? 'victory' : 'defeat'}"><header><div><span>${matchContext.kind === 'training' ? 'TRAINING REPORT' : result.won ? 'VICTORY REPORT' : 'BATTLE REPORT'}</span><h2>${result.won ? '本场胜利' : '本场落败'}</h2><p>${escapeHtml(extra)}</p></div><div class="pg-result-seal"><small>SCORE</small><strong>${result.score}</strong></div></header><div class="pg-result-ledger">${ledger}${achievements}<div class="pg-result-total"><span>${matchContext.kind === 'training' ? '训练表现评分' : '联盟战斗总分'}<small>${totalDetail}</small></span><strong>${result.score}</strong></div></div>${trainingStats}${trainingEvents}<div class="pg-result-teams">${lineup(result.playerTeamSnapshot, '我的队伍')}${lineup(result.opponentTeamSnapshot, '对手队伍')}</div><footer><span>${battleDifficultyLabels[matchContext.difficulty]} · 对手 LV.${matchContext.opponentLevelMin}–${matchContext.opponentLevelMax}</span><button class="pg-button primary" id="pg-result-continue">返回${destination === 'gyms' ? '道馆地图' : destination === 'adventure' ? '连战休息点' : destination === 'tournament' ? '大赛签表' : '训练场'} →</button></footer></section>`, matchContext.kind === 'training' ? '训练报告 · 本场未保存' : '联盟战报 · 结算已保存');
   body().querySelector<HTMLButtonElement>('#pg-result-continue')?.addEventListener('click', () => renderHub(destination));
 }
 

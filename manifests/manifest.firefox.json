@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "伪·道馆挑战",
   "version": "0.6.0",
-  "description": "在精灵贝壳梦加入八大道馆、八馆连战和16强冠军大赛。",
+  "description": "在精灵贝壳梦加入八大道馆、八馆连战、16强冠军大赛和自由训练场。",
   "browser_specific_settings": {
     "gecko": {
       "id": "pseudo-gym@example.invalid",

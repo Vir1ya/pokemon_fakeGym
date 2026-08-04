@@ -1,4 +1,4 @@
-import { fetchJson, loadMoveOptions } from '../integrations/pokeapi';
+import { fetchJson, loadMoveOptions, loadRandomTrainingTeam, loadTrainingPokemon } from '../integrations/pokeapi';
 import {
   abandonAdventure, completeAdventureBattle, completeTournamentBattle, createCampaignProgress,
   recordGymBattle, startAdventure, startTournament,
@@ -16,6 +16,10 @@ interface MoveRequest {
   level: number;
   types: string[];
 }
+
+type TrainingRequest =
+  | { type: 'LOAD_TRAINING_POKEMON'; query: string; level: number }
+  | { type: 'LOAD_RANDOM_TRAINING_TEAM'; count: 1 | 3 | 6; levels: number[]; seed: number };
 
 type CampaignRequest =
   | { type: 'LOAD_CAMPAIGN' }
@@ -148,10 +152,22 @@ async function handleCampaignRequest(message: CampaignRequest): Promise<Campaign
   }
 }
 
-chrome.runtime.onMessage.addListener((message: MoveRequest | CampaignRequest, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message: MoveRequest | TrainingRequest | CampaignRequest, _sender, sendResponse) => {
   if (message.type === 'LOAD_MOVE_OPTIONS') {
     loadMoveOptions(message.pokedexNo, message.level, message.types, cachedPokeApiJson)
       .then((result: MoveOptionsResponse) => sendResponse({ ok: true, result }))
+      .catch((error: unknown) => sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }));
+    return true;
+  }
+  if (message.type === 'LOAD_TRAINING_POKEMON') {
+    loadTrainingPokemon(message.query, message.level, cachedPokeApiJson)
+      .then((result) => sendResponse({ ok: true, result }))
+      .catch((error: unknown) => sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }));
+    return true;
+  }
+  if (message.type === 'LOAD_RANDOM_TRAINING_TEAM') {
+    loadRandomTrainingTeam(message.count, message.levels, message.seed, cachedPokeApiJson)
+      .then((result) => sendResponse({ ok: true, result }))
       .catch((error: unknown) => sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }));
     return true;
   }

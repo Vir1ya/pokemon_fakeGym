@@ -1,7 +1,27 @@
-export type MoveCategory = 'physical' | 'special';
+export type MoveCategory = 'physical' | 'special' | 'status';
 export type BattleSize = 1 | 3 | 6;
 export type BattleDifficulty = 'easy' | 'normal' | 'master';
 export type PokemonBattleRole = 'physical' | 'special' | 'balanced';
+export type BattleStatus = 'burn' | 'poison' | 'paralysis' | 'sleep' | 'freeze';
+export type BattleStat = 'attack' | 'defense' | 'specialAttack' | 'specialDefense' | 'speed' | 'accuracy' | 'evasion';
+export type StatStages = Partial<Record<BattleStat, number>>;
+
+export interface MoveEffect {
+  status?: BattleStatus;
+  statusTarget?: 'self' | 'opponent';
+  statusChance?: number;
+  healing?: number;
+  drain?: number;
+  flinchChance?: number;
+  minHits?: number;
+  maxHits?: number;
+  statChanges?: Array<{
+    stat: BattleStat;
+    stages: number;
+    target: 'self' | 'opponent';
+    chance: number;
+  }>;
+}
 
 export interface Stats {
   hp: number;
@@ -31,12 +51,15 @@ export interface CommunityPokemon {
 export interface MoveData {
   id: string;
   displayName: string;
+  description?: string;
   type: string;
   power: number;
   accuracy: number;
   category: MoveCategory;
   priority: number;
   learnedAt?: number;
+  learnMethod?: string;
+  effect?: MoveEffect;
   source: 'pokeapi' | 'fallback' | 'gym';
 }
 
@@ -52,6 +75,10 @@ export interface BattlePokemon {
   moves: MoveData[];
   battleRole?: PokemonBattleRole;
   speedBias?: number;
+  status?: BattleStatus;
+  statusTurns?: number;
+  statStages?: StatStages;
+  flinched?: boolean;
 }
 
 export interface GymConfig {
@@ -68,9 +95,14 @@ export interface GymConfig {
 }
 
 export type BattleActor = 'player' | 'opponent';
+export type BattleControl = 'ai' | 'manual';
+
+export type BattleAction =
+  | { type: 'move'; moveId: string }
+  | { type: 'switch'; teamIndex: number };
 
 export interface BattleEvent {
-  type: 'turn' | 'move' | 'miss' | 'damage' | 'faint' | 'switch' | 'result';
+  type: 'turn' | 'move' | 'miss' | 'critical' | 'damage' | 'faint' | 'switch' | 'status' | 'heal' | 'stat' | 'residual' | 'skip' | 'result';
   actor?: BattleActor;
   message: string;
   damage?: number;
@@ -82,6 +114,8 @@ export interface BattleEvent {
   hpAfter?: number;
   fromInstanceId?: string;
   toInstanceId?: string;
+  critical?: boolean;
+  voluntary?: boolean;
 }
 
 export interface BattleState {
@@ -93,12 +127,13 @@ export interface BattleState {
   activePlayerIndex: number;
   activeOpponentIndex: number;
   waitingForPlayerSwitch: boolean;
+  waitingForOpponentSwitch: boolean;
   events: BattleEvent[];
   ended: boolean;
   winner?: BattleActor;
 }
 
-export type BattleFrameType = 'turn' | 'withdraw' | 'send-out' | 'move' | 'miss' | 'damage' | 'faint' | 'result';
+export type BattleFrameType = 'turn' | 'withdraw' | 'send-out' | 'move' | 'miss' | 'critical' | 'damage' | 'faint' | 'status' | 'heal' | 'stat' | 'residual' | 'skip' | 'result';
 
 export interface BattleFrame {
   type: BattleFrameType;
@@ -135,8 +170,10 @@ export interface BattlePokemonSnapshot {
   hp: number;
   maxHp: number;
   fainted: boolean;
+  status?: BattleStatus;
   order: number;
-  moves: Array<Pick<MoveData, 'id' | 'displayName' | 'type' | 'category'>>;
+  moves: Array<Pick<MoveData, 'id' | 'displayName' | 'type' | 'category'> &
+    Partial<Pick<MoveData, 'description' | 'power' | 'accuracy' | 'effect'>>>;
 }
 
 export interface ScoreBreakdownItem {
@@ -152,9 +189,45 @@ export interface ScoreBreakdown {
   items: ScoreBreakdownItem[];
 }
 
+export interface BattleAchievementStats {
+  playerCriticalHits: number;
+  opponentCriticalHits: number;
+  playerMisses: number;
+  opponentMisses: number;
+  superEffectiveHits: number;
+  notVeryEffectiveHits: number;
+  immuneHits: number;
+  opponentsKnockedOut: number;
+  playersKnockedOut: number;
+  playerVoluntarySwitches: number;
+  opponentVoluntarySwitches: number;
+  turns: number;
+  playerDamageTaken: number;
+  lastSurvivorHp?: number;
+  lastSurvivorMaxHp?: number;
+  playerParticipants: number;
+  opponentParticipants: number;
+  playerSurvivors: number;
+}
+
+export type BattleAchievementId =
+  | 'one-mon-army' | 'last-stand' | 'flawless' | 'blitz' | 'type-master'
+  | 'switch-artist' | 'all-hands' | 'chosen-one' | 'never-give-up' | 'too-stubborn' | 'chip-master';
+
+export interface BattleAchievementAward {
+  id: BattleAchievementId;
+  symbol: string;
+  title: string;
+  description: string;
+  points: number;
+}
+
 export interface BattleResult {
   won: boolean;
   score: number;
+  baseScore?: number;
+  achievementBonus?: number;
+  achievements?: BattleAchievementAward[];
   turns: number;
   remainingHp: number;
   maxHp: number;
@@ -171,12 +244,27 @@ export interface BattleResult {
   playerTeamSnapshot: BattlePokemonSnapshot[];
   opponentTeamSnapshot: BattlePokemonSnapshot[];
   scoreBreakdown?: ScoreBreakdown;
+  achievementStats?: BattleAchievementStats;
+}
+
+export interface TrainingPokemonProfile {
+  pokedexNo: number;
+  name: string;
+  types: string[];
+  spriteUrl?: string;
+  battleRole: PokemonBattleRole;
+  speedBias: number;
+}
+
+export interface TrainingPokemonResponse {
+  profile: TrainingPokemonProfile;
+  moves: MoveOptionsResponse;
 }
 
 export interface MoveOptionsResponse {
   options: MoveData[];
   defaults: string[];
-  source: 'pokeapi' | 'cache' | 'fallback';
+  source: 'pokeapi' | 'cache' | 'fallback' | 'mixed';
   artworkUrl?: string;
 }
 
